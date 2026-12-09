@@ -27,6 +27,8 @@ from atlas.data import (
     sample_covisibility_dfs_path,
     scene_to_training_sample,
 )
+from atlas.dataset import AtlasMultiViewDataset, make_pinhole_from_tensor
+from atlas.vae_adapter import FrozenDiffusersVAEAdapter, build_latent_codec
 from atlas.distillation import CriticAdversarialHead, SelfGradientForcingDistiller
 from atlas.flags import BlockRole, BlockSpec, PackedSequence, SequenceLayout, TokenFlags, pack_layouts
 from atlas.layers import AtlasParallelBlock, GlobalKVCache, SharedAdaLNSingle

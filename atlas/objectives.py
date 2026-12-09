@@ -78,6 +78,7 @@ def build_teacher_forcing_tokens_and_targets(
     """
     dev = sample.views[0].latent.device
     dtype = sample.views[0].latent.dtype
+    raw_model = model.module if hasattr(model, "module") else model
 
     drop_caption = False
     drop_cameras = False
@@ -93,7 +94,7 @@ def build_teacher_forcing_tokens_and_targets(
     # 1. Text block
     num_txt = 0
     if sample.text_hidden is not None and (not drop_caption) and sample.text_hidden.shape[0] > 0:
-        txt_batch = model.text_projector(sample.text_hidden.to(device=dev, dtype=dtype))
+        txt_batch = raw_model.text_projector(sample.text_hidden.to(device=dev, dtype=dtype))
         token_blocks.append(txt_batch)
         num_txt = txt_batch.num_tokens
 
@@ -109,7 +110,7 @@ def build_teacher_forcing_tokens_and_targets(
         and (not drop_cameras)
         and sample.anchor_uv.shape[0] > 0
     ):
-        anc_batch = model.anchor_embedder(
+        anc_batch = raw_model.anchor_embedder(
             uv_px=sample.anchor_uv.to(dev),
             depths_z=sample.anchor_depth.to(dev),
             image_hw=sample.anchor_image_hw,
@@ -140,7 +141,7 @@ def build_teacher_forcing_tokens_and_targets(
         vw = sample.views[idx]
         cam = None if drop_cameras else vw.camera
         c2w = None if drop_cameras else vw.cam_to_world
-        clean_blk = model.view_embedder(
+        clean_blk = raw_model.view_embedder(
             latent_grid=vw.latent,
             noise_level=0.0,
             timestamp=vw.timestamp,
@@ -162,7 +163,7 @@ def build_teacher_forcing_tokens_and_targets(
 
         cam = None if drop_cameras else vw.camera
         c2w = None if drop_cameras else vw.cam_to_world
-        noisy_blk = model.view_embedder(
+        noisy_blk = raw_model.view_embedder(
             latent_grid=z_i,
             noise_level=t_i,
             timestamp=vw.timestamp,

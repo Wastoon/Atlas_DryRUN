@@ -103,6 +103,45 @@ class AtlasConfig:
         )
 
     @classmethod
+    def atlas_h20_base(cls, latent_channels: int = 16) -> "AtlasConfig":
+        """~630M-param preset tailored for 1x-8x H20 96GB BF16 training (exact 128d head split)."""
+        return cls(
+            name="atlas-h20-base",
+            num_layers=20,
+            width=1536,
+            num_query_heads=12,
+            num_kv_heads=4,
+            head_dim=128,
+            latent_channels=latent_channels,
+        )
+
+    @classmethod
+    def atlas_h20_medium(cls, latent_channels: int = 16) -> "AtlasConfig":
+        """~230M-param preset tailored for fast single-GPU H20 96GB BF16 convergence."""
+        return cls(
+            name="atlas-h20-medium",
+            num_layers=16,
+            width=1024,
+            num_query_heads=8,
+            num_kv_heads=2,
+            head_dim=128,
+            latent_channels=latent_channels,
+        )
+
+    @classmethod
+    def atlas_v100_120m(cls, latent_channels: int = 16) -> "AtlasConfig":
+        """~120M-param preset tailored for 32GB V100 FP16 training."""
+        return cls(
+            name="atlas-v100-120m",
+            num_layers=12,
+            width=768,
+            num_query_heads=6,
+            num_kv_heads=2,
+            head_dim=128,
+            latent_channels=latent_channels,
+        )
+
+    @classmethod
     def atlas_dryrun_small(cls, latent_channels: int = 128) -> "AtlasConfig":
         """muP-compatible small configuration preserving exact 128-dim RoPE+RICE head split."""
         return cls(
@@ -127,6 +166,25 @@ class AtlasConfig:
             head_dim=128,
             latent_channels=latent_channels,
         )
+
+    @classmethod
+    def from_preset(cls, name: str, latent_channels: int = 16) -> "AtlasConfig":
+        key = name.lower().strip()
+        if key == "atlas-14b":
+            return cls.atlas_14b()
+        if key == "atlas-5b":
+            return cls.atlas_5b()
+        if key == "atlas-h20-base":
+            return cls.atlas_h20_base(latent_channels=latent_channels)
+        if key == "atlas-h20-medium":
+            return cls.atlas_h20_medium(latent_channels=latent_channels)
+        if key == "atlas-v100-120m":
+            return cls.atlas_v100_120m(latent_channels=latent_channels)
+        if key == "atlas-dryrun-small":
+            return cls.atlas_dryrun_small(latent_channels=latent_channels)
+        if key == "atlas-dryrun-tiny":
+            return cls.atlas_dryrun_tiny(latent_channels=latent_channels)
+        raise ValueError(f"Unknown AtlasConfig preset: {name}")
 
 
 @dataclass

@@ -477,6 +477,62 @@ class TestAtlasPaperInvariants(unittest.TestCase):
         assert initial_loss is not None and final_loss is not None
         self.assertLess(final_loss, initial_loss * 0.65)
 
+    def test_14_h20_presets_and_multiview_dataset_loader(self) -> None:
+        """Verify H20/V100 presets preserve exact 128-dim head geometry and dataset loader works."""
+        import json
+        import tempfile
+        from pathlib import Path
+        import numpy as np
+        from PIL import Image
+        from atlas.dataset import AtlasMultiViewDataset
+
+        for preset_name in ("atlas-v100-120m", "atlas-h20-medium", "atlas-h20-base"):
+            cfg = AtlasConfig.from_preset(preset_name, latent_channels=16)
+            self.assertEqual(cfg.head_dim, 128)
+            self.assertEqual(cfg.rice_channels, 20)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            seq_dir = root / "sequences" / "seq_test_001"
+            (seq_dir / "rgb").mkdir(parents=True)
+            (seq_dir / "depth").mkdir(parents=True)
+            n = 10
+            for i in range(n):
+                Image.fromarray(np.full((64, 64, 3), 120, dtype=np.uint8)).save(seq_dir / "rgb" / f"{i:06d}.jpg")
+                Image.fromarray(np.full((64, 64), 2000, dtype=np.uint16)).save(seq_dir / "depth" / f"{i:06d}.png")
+            np.save(seq_dir / "poses.npy", np.repeat(np.eye(4, dtype=np.float32)[None], n, axis=0))
+            np.save(seq_dir / "timestamps.npy", np.arange(n, dtype=np.float32) * 0.5)
+            np.save(seq_dir / "covisibility.npy", np.ones((n, n), dtype=np.float32) * 0.4)
+            (seq_dir / "meta.json").write_text(
+                json.dumps(
+                    {
+                        "name": "seq_test_001",
+                        "num_frames": n,
+                        "image_height": 64,
+                        "image_width": 64,
+                        "intrinsics": {"fx": 32.0, "fy": 32.0, "cx": 31.5, "cy": 31.5},
+                        "has_depth": True,
+                        "caption": "Test indoor room.",
+                    }
+                )
+            )
+            (root / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "splits": {
+                            "train": [{"name": "seq_test_001", "num_frames": n, "has_depth": True}],
+                            "val": [{"name": "seq_test_001", "num_frames": n, "has_depth": True}],
+                        }
+                    }
+                )
+            )
+            ds = AtlasMultiViewDataset(root, split="train", num_views=4, image_size=32, require_depth=True)
+            item = ds[0]
+            self.assertEqual(item["rgb_images"].shape, (4, 3, 32, 32))
+            self.assertEqual(item["depth_maps"].shape, (4, 32, 32))
+            self.assertEqual(item["cam_to_worlds"].shape, (4, 4, 4))
+            self.assertAlmostEqual(float(item["intrinsics"][0].item()), 16.0, places=4)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

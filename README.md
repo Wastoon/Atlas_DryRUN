@@ -110,6 +110,25 @@ python scripts/run_dryrun.py --steps 40 --steps-3d 20 --wandb-mode offline --out
 python scripts/run_dryrun.py --steps 100 --steps-3d 40 --wandb-mode online --wandb-project Atlas_DryRUN
 ```
 
+### 4. Project Aria ADT Preprocessing & H20 96GB Production Training
+
+Convert raw Project Aria Digital Twin (ADT) `.vrs` sequences (RGB + metric depth + 6DoF poses + Fisheye624 calibration) into upright `512×512` Atlas multi-view sequences:
+
+```bash
+python scripts/preprocess_aria_adt.py \
+  --input-root /mnt/bn/adt/projectaria_tools_adt_data \
+  --output-root /mnt/bn/adt/atlas_training/datasets/aria_adt_atlas \
+  --image-size 512 --target-fps 2.0 --max-frames-per-seq 120 --workers 24
+```
+
+Launch H20 96GB BF16 / Multi-GPU DDP training (auto-detects 1–8 GPUs, uses local frozen SDXL/FLUX VAE + W&B):
+
+```bash
+bash scripts/launch_h20.sh
+# Or customize preset / resolution / views:
+PRESET=atlas-h20-base IMAGE_SIZE=512 NUM_VIEWS=16 PHASE=both bash scripts/launch_h20.sh
+```
+
 ---
 
 ## Citation
