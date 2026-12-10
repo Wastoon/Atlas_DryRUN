@@ -533,6 +533,35 @@ class TestAtlasPaperInvariants(unittest.TestCase):
             self.assertEqual(item["cam_to_worlds"].shape, (4, 4, 4))
             self.assertAlmostEqual(float(item["intrinsics"][0].item()), 16.0, places=4)
 
+    def test_15_ascend_910c_presets_and_npu_safe_sdpa_equivalence(self) -> None:
+        """Verify Ascend 910C presets and exact numerical equivalence of NPU additive-bias SDPA."""
+        from atlas.device import safe_sdpa, select_amp_dtype
+
+        for preset_name in ("atlas-910c-medium", "atlas-910c-base"):
+            cfg = AtlasConfig.from_preset(preset_name, latent_channels=16)
+            self.assertEqual(cfg.head_dim, 128)
+            self.assertEqual(cfg.rice_channels, 20)
+
+        # Verify NPU AMP selection defaults to BF16 without GradScaler
+        from types import SimpleNamespace
+
+        amp_dt, use_scaler = select_amp_dtype(SimpleNamespace(type="npu"), "auto")  # type: ignore[arg-type]
+        self.assertEqual(amp_dt, torch.bfloat16)
+        self.assertFalse(use_scaler)
+
+        # Verify NPU additive-mask SDPA matches boolean-mask SDPA within 1e-5
+        torch.manual_seed(77)
+        q = torch.randn(1, 4, 12, 128)
+        k = torch.randn(1, 4, 20, 128)
+        v = torch.randn(1, 4, 20, 128)
+        bool_mask = torch.zeros((1, 1, 12, 20), dtype=torch.bool)
+        for i in range(12):
+            bool_mask[:, :, i, : 8 + i + 1] = True
+
+        out_bool = safe_sdpa(q, k, v, attn_mask=bool_mask, scale=0.125, force_additive_mask=False)
+        out_add = safe_sdpa(q, k, v, attn_mask=bool_mask, scale=0.125, force_additive_mask=True)
+        self.assertTrue(torch.allclose(out_bool, out_add, atol=1e-5, rtol=1e-5))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

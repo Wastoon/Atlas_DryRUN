@@ -28,6 +28,17 @@ from atlas.data import (
     scene_to_training_sample,
 )
 from atlas.dataset import AtlasMultiViewDataset, make_pinhole_from_tensor
+from atlas.device import (
+    autocast_context,
+    configure_hardware_flags,
+    init_distributed_device,
+    is_npu_available,
+    make_grad_scaler,
+    max_memory_allocated_gb,
+    resolve_device_type,
+    safe_sdpa,
+    select_amp_dtype,
+)
 from atlas.vae_adapter import FrozenDiffusersVAEAdapter, build_latent_codec
 from atlas.distillation import CriticAdversarialHead, SelfGradientForcingDistiller
 from atlas.flags import BlockRole, BlockSpec, PackedSequence, SequenceLayout, TokenFlags, pack_layouts

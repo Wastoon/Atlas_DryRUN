@@ -129,6 +129,16 @@ bash scripts/launch_h20.sh
 PRESET=atlas-h20-base IMAGE_SIZE=512 NUM_VIEWS=16 PHASE=both bash scripts/launch_h20.sh
 ```
 
+### 5. Huawei Ascend 910C (64GB NPU / CANN / HCCL) Training
+
+Unified hardware abstraction (`atlas/device.py`) provides native `torch_npu` + `hccl` DDP + BF16 + NPU-safe additive-bias SDPA (`safe_sdpa`) + CPU-safe quantile scale grounding:
+
+```bash
+bash scripts/launch_910c.sh
+# Or customize for 8x Ascend 910C HCCL DDP:
+PRESET=atlas-910c-base IMAGE_SIZE=256 NUM_VIEWS=12 PACK_SIZE=1 GRAD_ACCUM=4 bash scripts/launch_910c.sh
+```
+
 ---
 
 ## Citation

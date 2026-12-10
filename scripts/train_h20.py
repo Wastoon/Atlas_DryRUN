@@ -49,32 +49,15 @@ from atlas import (
     sample_scale_anchors_fps,
 )
 from atlas.dataset import AtlasMultiViewDataset, make_pinhole_from_tensor
+from atlas.device import (
+    autocast_context,
+    configure_hardware_flags,
+    init_distributed_device,
+    make_grad_scaler,
+    max_memory_allocated_gb,
+    select_amp_dtype,
+)
 from atlas.vae_adapter import build_latent_codec
-
-
-def _init_distributed() -> tuple[int, int, int, torch.device]:
-    if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
-        rank = int(os.environ["RANK"])
-        world_size = int(os.environ["WORLD_SIZE"])
-        local_rank = int(os.environ.get("LOCAL_RANK", 0))
-        backend = "nccl" if torch.cuda.is_available() else "gloo"
-        dist.init_process_group(backend=backend)
-        if torch.cuda.is_available():
-            torch.cuda.set_device(local_rank)
-            device = torch.device(f"cuda:{local_rank}")
-        else:
-            device = torch.device("cpu")
-        return rank, local_rank, world_size, device
-    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-    return 0, 0, 1, device
-
-
-def _select_amp_dtype(device: torch.device, precision: str) -> tuple[torch.dtype, bool]:
-    if device.type != "cuda" or precision == "fp32":
-        return torch.float32, False
-    if precision == "bf16" or (precision == "auto" and torch.cuda.is_bf16_supported()):
-        return torch.bfloat16, False
-    return torch.float16, True  # FP16 needs GradScaler (e.g. V100)
 
 
 def _views_to_grid_pil(rgb_views: torch.Tensor) -> Image.Image:
@@ -173,11 +156,14 @@ def main() -> None:
             "atlas-dryrun-tiny",
             "atlas-dryrun-small",
             "atlas-v100-120m",
+            "atlas-910c-medium",
+            "atlas-910c-base",
             "atlas-h20-medium",
             "atlas-h20-base",
             "atlas-5b",
         ],
     )
+    parser.add_argument("--device-type", type=str, default="auto", choices=["auto", "npu", "cuda", "cpu"])
     parser.add_argument("--phase", type=str, default="nvs", choices=["nvs", "atlas3d", "both"])
     parser.add_argument("--image-size", type=int, default=256)
     parser.add_argument("--num-views", type=int, default=8)
@@ -202,15 +188,13 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
-    rank, local_rank, world_size, device = _init_distributed()
+    rank, local_rank, world_size, device = init_distributed_device(args.device_type)
     is_main = rank == 0
     torch.manual_seed(args.seed + rank)
     np.random.seed(args.seed + rank)
-    if device.type == "cuda":
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
+    configure_hardware_flags(device)
 
-    amp_dtype, use_scaler = _select_amp_dtype(device, args.precision)
+    amp_dtype, use_scaler = select_amp_dtype(device, args.precision)
     out_dir = Path(args.output_dir)
     if is_main:
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -218,7 +202,7 @@ def main() -> None:
         (out_dir / "media").mkdir(parents=True, exist_ok=True)
 
     # 1. Load frozen pretrained VAE (local_files_only=True, zero internet required!)
-    vae_dtype = amp_dtype if device.type == "cuda" else torch.float32
+    vae_dtype = amp_dtype if device.type in ("cuda", "npu") else torch.float32
     codec = build_latent_codec(args.vae_path, fallback_latent_channels=16, device=device, dtype=vae_dtype)
     latent_channels = int(codec.latent_channels)
 
@@ -232,7 +216,7 @@ def main() -> None:
     param_info = model_raw.count_parameters()
     if is_main:
         print(
-            f"[Atlas H20 Trainer] preset={cfg.name} | params={param_info['total']:,} | "
+            f"[Atlas Trainer] preset={cfg.name} | params={param_info['total']:,} | "
             f"latent_ch={latent_channels} | device={device} | world_size={world_size} | "
             f"amp={amp_dtype} | vae={args.vae_path}",
             flush=True,
@@ -241,7 +225,7 @@ def main() -> None:
     model: torch.nn.Module = (
         DDP(
             model_raw,
-            device_ids=[local_rank] if device.type == "cuda" else None,
+            device_ids=[local_rank] if device.type in ("cuda", "npu") else None,
             find_unused_parameters=True,  # Safe under stochastic caption/anchor dropout
         )
         if world_size > 1
@@ -296,7 +280,7 @@ def main() -> None:
         lr=args.lr,
         betas=(0.9, 0.95),
     )
-    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
+    scaler = make_grad_scaler(device, enabled=use_scaler)
 
     start_step = 0
     if args.resume and Path(args.resume).is_file():
@@ -352,11 +336,7 @@ def main() -> None:
                     _raw_item_to_training_sample(item, model_raw, codec, device, augment_scale=True)
                     for item in raw_batch
                 ]
-                with torch.amp.autocast(
-                    device_type=device.type,
-                    dtype=amp_dtype,
-                    enabled=(device.type == "cuda" and amp_dtype != torch.float32),
-                ):
+                with autocast_context(device, amp_dtype):
                     loss, m = compute_packed_teacher_forcing_loss(
                         model=model,  # type: ignore[arg-type]
                         samples=samples,
@@ -387,11 +367,7 @@ def main() -> None:
 
             if is_main and (step == 1 or step % args.log_every == 0 or step == args.steps):
                 elapsed = max(time.time() - t_start, 1e-4)
-                peak_gb = (
-                    float(torch.cuda.max_memory_allocated(device)) / (1024**3)
-                    if device.type == "cuda"
-                    else 0.0
-                )
+                peak_gb = max_memory_allocated_gb(device)
                 row = {
                     "step": step,
                     "train/velocity_mse": accum_vel_loss,
@@ -506,11 +482,7 @@ def main() -> None:
                 for i in range(lats.shape[0])
             ]
             opt3d.zero_grad(set_to_none=True)
-            with torch.amp.autocast(
-                device_type=device.type,
-                dtype=amp_dtype,
-                enabled=(device.type == "cuda" and amp_dtype != torch.float32),
-            ):
+            with autocast_context(device, amp_dtype):
                 loss_d, m_d = atlas3d.two_pass_scheduled_sampling_loss(
                     p_views,
                     [dep_s[i] for i in range(lats.shape[0])],

@@ -103,6 +103,32 @@ class AtlasConfig:
         )
 
     @classmethod
+    def atlas_910c_base(cls, latent_channels: int = 16) -> "AtlasConfig":
+        """~630M-param preset tailored for Huawei Ascend 910C 64GB BF16 / 8x HCCL DDP."""
+        return cls(
+            name="atlas-910c-base",
+            num_layers=20,
+            width=1536,
+            num_query_heads=12,
+            num_kv_heads=4,
+            head_dim=128,
+            latent_channels=latent_channels,
+        )
+
+    @classmethod
+    def atlas_910c_medium(cls, latent_channels: int = 16) -> "AtlasConfig":
+        """~230M-param preset tailored for single-card Huawei Ascend 910C 64GB BF16."""
+        return cls(
+            name="atlas-910c-medium",
+            num_layers=16,
+            width=1024,
+            num_query_heads=8,
+            num_kv_heads=2,
+            head_dim=128,
+            latent_channels=latent_channels,
+        )
+
+    @classmethod
     def atlas_h20_base(cls, latent_channels: int = 16) -> "AtlasConfig":
         """~630M-param preset tailored for 1x-8x H20 96GB BF16 training (exact 128d head split)."""
         return cls(
@@ -174,6 +200,10 @@ class AtlasConfig:
             return cls.atlas_14b()
         if key == "atlas-5b":
             return cls.atlas_5b()
+        if key == "atlas-910c-base":
+            return cls.atlas_910c_base(latent_channels=latent_channels)
+        if key == "atlas-910c-medium":
+            return cls.atlas_910c_medium(latent_channels=latent_channels)
         if key == "atlas-h20-base":
             return cls.atlas_h20_base(latent_channels=latent_channels)
         if key == "atlas-h20-medium":

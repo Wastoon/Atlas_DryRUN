@@ -236,7 +236,9 @@ def normalize_and_augment_scene_scale(
     valid_d = d[d > 1e-3]
     if valid_d.numel() > 0:
         disp = 1.0 / valid_d
-        p90_disp = float(torch.quantile(disp, 0.90).clamp_min(1e-6).item())
+        # Compute quantile on CPU when running on Ascend NPU to avoid AICPU quantile fallback issues
+        disp_q = disp.detach().cpu() if disp.device.type == "npu" else disp
+        p90_disp = float(torch.quantile(disp_q, 0.90).clamp_min(1e-6).item())
     else:
         p90_disp = 1.0
 

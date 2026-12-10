@@ -11,6 +11,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from atlas.config import AtlasConfig
+from atlas.device import safe_sdpa
 from atlas.flags import TokenFlags
 from atlas.modalities import ScaleFreeRMSNorm, sinusoidal_embedding
 from atlas.rice import RICEAndRoPEConditioner
@@ -237,7 +238,7 @@ class AtlasParallelBlock(nn.Module):
         if attn_mask is not None:
             sdpa_mask = attn_mask.unsqueeze(0).unsqueeze(0)  # [1, 1, S_q, S_kv]
 
-        attn_raw = F.scaled_dot_product_attention(
+        attn_raw = safe_sdpa(
             q_b,
             k_b,
             v_b,
