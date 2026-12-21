@@ -77,8 +77,26 @@ def _depths_to_grid_pil(depths: List[torch.Tensor]) -> Image.Image:
     return Image.fromarray(np.concatenate(strips, axis=1))
 
 
+def _pil_to_chw_uint8(img: Image.Image) -> np.ndarray:
+    arr = np.asarray(img.convert("RGB"), dtype=np.uint8)
+    return np.transpose(arr, (2, 0, 1))
+
+
+def _stack_comparison_pil(gt_img: Image.Image, seq_img: Image.Image, bit_img: Image.Image) -> Image.Image:
+    imgs = [np.asarray(im.convert("RGB"), dtype=np.uint8) for im in (gt_img, seq_img, bit_img)]
+    w = min(im.shape[1] for im in imgs)
+    cropped = [im[:, :w, :] for im in imgs]
+    sep = np.full((4, w, 3), 32, dtype=np.uint8)
+    return Image.fromarray(np.concatenate([cropped[0], sep, cropped[1], sep, cropped[2]], axis=0))
+
+
 def _collate_identity(batch: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return batch
+
+
+def _ema_decay_at_step(step: int, max_decay: float) -> float:
+    """Standard diffusion EMA warmup so muP zero-init weights are not frozen at early steps."""
+    return min(float(max_decay), float(1 + step) / float(10 + step))
 
 
 def _update_ema(ema_model: torch.nn.Module, model: torch.nn.Module, decay: float) -> None:
@@ -183,6 +201,20 @@ def main() -> None:
     parser.add_argument("--save-every", type=int, default=500)
     parser.add_argument("--eval-steps", type=int, default=16)
     parser.add_argument("--resume", type=str, default="")
+    parser.add_argument(
+        "--init-from",
+        type=str,
+        default="",
+        help="Warm-start model & EMA weights from a prior stage checkpoint (e.g. 256p -> 512p) with fresh step=0 & LR schedule.",
+    )
+    parser.add_argument(
+        "--reset-ema-on-resume",
+        action="store_true",
+        default=False,
+        help="Re-initialize EMA weights from live model weights when resuming (useful after fixing EMA warmup).",
+    )
+    parser.add_argument("--tb-dir", type=str, default="", help="TensorBoard log dir (defaults to <output-dir>/tb_logs)")
+    parser.add_argument("--no-tensorboard", action="store_true", default=False)
     parser.add_argument("--wandb-mode", type=str, default="offline", choices=["online", "offline", "disabled"])
     parser.add_argument("--wandb-project", type=str, default="Atlas_H20_ADT")
     parser.add_argument("--seed", type=int, default=42)
@@ -286,13 +318,41 @@ def main() -> None:
     if args.resume and Path(args.resume).is_file():
         ckpt = torch.load(args.resume, map_location=device)
         model_raw.load_state_dict(ckpt["model"])
-        ema_model.load_state_dict(ckpt["ema"])
+        if args.reset_ema_on_resume or "ema" not in ckpt:
+            ema_model.load_state_dict(model_raw.state_dict())
+        else:
+            ema_model.load_state_dict(ckpt["ema"])
         optimizer.load_state_dict(ckpt["optimizer"])
         start_step = int(ckpt.get("step", 0))
         if is_main:
-            print(f"[Resume] Loaded checkpoint {args.resume} at step {start_step}", flush=True)
+            ema_note = " (EMA reset from live model)" if args.reset_ema_on_resume else ""
+            print(f"[Resume] Loaded checkpoint {args.resume} at step {start_step}{ema_note}", flush=True)
+    elif args.init_from and Path(args.init_from).is_file():
+        ckpt = torch.load(args.init_from, map_location=device)
+        init_state = ckpt.get("ema", ckpt["model"])
+        model_raw.load_state_dict(init_state)
+        ema_model.load_state_dict(init_state)
+        if is_main:
+            src_step = int(ckpt.get("step", 0))
+            print(
+                f"[InitFrom] Warm-started model & EMA from {args.init_from} (src_step={src_step}) "
+                f"for new stage (step=0, lr={args.lr:.2e})",
+                flush=True,
+            )
 
-    # 4. Initialize W&B on rank 0
+    # 4. Initialize W&B and native TensorBoard SummaryWriter on rank 0
+    tb_writer = None
+    if is_main and not args.no_tensorboard:
+        try:
+            from torch.utils.tensorboard import SummaryWriter
+
+            tb_dir = Path(args.tb_dir) if args.tb_dir else (out_dir / "tb_logs")
+            tb_dir.mkdir(parents=True, exist_ok=True)
+            tb_writer = SummaryWriter(log_dir=str(tb_dir))
+            print(f"[TensorBoard] Writing native events to {tb_dir}", flush=True)
+        except Exception as exc:
+            print(f"[warn] TensorBoard init failed ({exc}); continuing without TB.", flush=True)
+
     wb_run = None
     if is_main and args.wandb_mode != "disabled":
         try:
@@ -363,7 +423,8 @@ def main() -> None:
             else:
                 optimizer.step()
 
-            _update_ema(ema_model, model_raw, args.ema_decay)
+            ema_decay_cur = _ema_decay_at_step(step, args.ema_decay)
+            _update_ema(ema_model, model_raw, ema_decay_cur)
 
             if is_main and (step == 1 or step % args.log_every == 0 or step == args.steps):
                 elapsed = max(time.time() - t_start, 1e-4)
@@ -374,6 +435,7 @@ def main() -> None:
                     "train/x_pred_mse": accum_x_mse,
                     "train/grad_norm": grad_norm,
                     "train/lr": optimizer.param_groups[0]["lr"],
+                    "train/ema_decay": ema_decay_cur,
                     "train/tokens_per_step": accum_tokens * world_size,
                     "sys/peak_vram_gb": peak_gb,
                     "sys/steps_per_sec": (step - start_step) / elapsed,
@@ -381,11 +443,16 @@ def main() -> None:
                 print(
                     f"[NVS {step:05d}/{args.steps:05d}] vel_mse={accum_vel_loss:.4f} | "
                     f"x_mse={accum_x_mse:.4f} | gnorm={grad_norm:.2f} | "
-                    f"lr={row['train/lr']:.2e} | vram={peak_gb:.2f}GB",
+                    f"lr={row['train/lr']:.2e} | ema={ema_decay_cur:.4f} | vram={peak_gb:.2f}GB",
                     flush=True,
                 )
                 with metrics_log_path.open("a", encoding="utf-8") as f:
                     f.write(json.dumps(row) + "\n")
+                if tb_writer is not None:
+                    for k, v in row.items():
+                        if k != "step":
+                            tb_writer.add_scalar(k, float(v), global_step=step)
+                    tb_writer.flush()
                 if wb_run is not None:
                     wb_run.log(row, step=step)
 
@@ -409,8 +476,10 @@ def main() -> None:
                 ]
                 engine = AtlasRolloutEngine(ema_model, num_steps=args.eval_steps, camera_cfg_scale=2.0)
                 eval_metrics: Dict[str, Any] = {}
+                eval_pils: Dict[str, Image.Image] = {}
                 gt_grid = _views_to_grid_pil(val_item["rgb_images"][2:])
                 gt_grid.save(out_dir / "media" / f"step_{step:06d}_gt.png")
+                eval_pils["gt"] = gt_grid
 
                 for mode_name, gen_fn in [
                     ("sequential", lambda: engine.rollout_sequential(cond_in, queries, val_sample.text_hidden)),
@@ -419,15 +488,30 @@ def main() -> None:
                     gen_lats = gen_fn()
                     gen_stack = torch.stack(gen_lats, dim=0)
                     gt_stack = torch.stack([v.latent for v in tgt_gt], dim=0)
-                    eval_metrics[f"val/{mode_name}_latent_mse"] = float((gen_stack - gt_stack).pow(2).mean().item())
+                    mse_val = float((gen_stack - gt_stack).pow(2).mean().item())
+                    eval_metrics[f"val/{mode_name}_latent_mse"] = mse_val
                     gen_rgb = codec.decode(gen_stack)
                     pil = _views_to_grid_pil(gen_rgb)
                     pil.save(out_dir / "media" / f"step_{step:06d}_{mode_name}.png")
+                    eval_pils[mode_name] = pil
+                    if tb_writer is not None:
+                        tb_writer.add_scalar(f"val/{mode_name}_latent_mse", mse_val, global_step=step)
+                        tb_writer.add_image(f"media/val_{mode_name}", _pil_to_chw_uint8(pil), global_step=step, dataformats="CHW")
                     if wb_run is not None:
                         import wandb
 
                         eval_metrics[f"media/val_{mode_name}"] = wandb.Image(pil, caption=f"step {step} {mode_name}")
 
+                if tb_writer is not None:
+                    tb_writer.add_image("media/val_gt", _pil_to_chw_uint8(gt_grid), global_step=step, dataformats="CHW")
+                    comp_pil = _stack_comparison_pil(eval_pils["gt"], eval_pils["sequential"], eval_pils["bit_reversal"])
+                    tb_writer.add_image(
+                        "media/val_comparison_gt_seq_bitrev",
+                        _pil_to_chw_uint8(comp_pil),
+                        global_step=step,
+                        dataformats="CHW",
+                    )
+                    tb_writer.flush()
                 if wb_run is not None:
                     import wandb
 
@@ -455,6 +539,8 @@ def main() -> None:
 
     # 6. Phase 2: Atlas-3D Post-Training (1-step depth + two-pass scheduled sampling + 3DGS)
     if args.phase in ("atlas3d", "both") and args.steps_3d > 0:
+        if dist.is_initialized():
+            dist.barrier()
         depth_ds = AtlasMultiViewDataset(
             dataset_root=args.dataset_root,
             split="train",
@@ -462,13 +548,14 @@ def main() -> None:
             image_size=args.image_size,
             require_depth=True,
             samples_per_epoch=max(args.steps_3d * 2, 64),
-            seed=args.seed + 77,
+            seed=args.seed + 77 + rank,
         )
         atlas3d = Atlas3DModel(model_raw, Atlas3DConfig()).to(device)
+        atlas3d.train()
         opt3d = torch.optim.AdamW(atlas3d.parameters(), lr=min(args.lr, 1.4e-5) * 2.0, betas=(0.9, 0.95), weight_decay=0.01)
 
         for step3d in range(1, args.steps_3d + 1):
-            item = depth_ds[(step3d - 1) % len(depth_ds)]
+            item = depth_ds[(step3d - 1 + rank) % len(depth_ds)]
             rgb = item["rgb_images"].to(device)
             dep = item["depth_maps"].to(device)
             val = item["valid_masks"].to(device)
@@ -482,7 +569,7 @@ def main() -> None:
                 for i in range(lats.shape[0])
             ]
             opt3d.zero_grad(set_to_none=True)
-            with autocast_context(device, amp_dtype):
+            with autocast_context(device, amp_dtype, cache_enabled=False):
                 loss_d, m_d = atlas3d.two_pass_scheduled_sampling_loss(
                     p_views,
                     [dep_s[i] for i in range(lats.shape[0])],
@@ -498,6 +585,10 @@ def main() -> None:
                     f"depth_loss={m_d['loss_depth']:.4f} | abs_rel={m_d['abs_rel']:.4f}",
                     flush=True,
                 )
+                if tb_writer is not None:
+                    tb_writer.add_scalar("atlas3d/depth_loss", float(m_d["loss_depth"]), global_step=args.steps + step3d)
+                    tb_writer.add_scalar("atlas3d/abs_rel", float(m_d["abs_rel"]), global_step=args.steps + step3d)
+                    tb_writer.flush()
                 if wb_run is not None:
                     wb_run.log(
                         {"atlas3d/depth_loss": m_d["loss_depth"], "atlas3d/abs_rel": m_d["abs_rel"]},
@@ -517,12 +608,23 @@ def main() -> None:
             pred_d, _ = atlas3d.infer_depths_autoregressive(vviews, image_hw=(args.image_size, args.image_size))
             dpil = _depths_to_grid_pil(pred_d)
             dpil.save(out_dir / "media" / "atlas3d_val_depths.png")
+            if tb_writer is not None:
+                tb_writer.add_image(
+                    "media/atlas3d_val_depths",
+                    _pil_to_chw_uint8(dpil),
+                    global_step=args.steps + args.steps_3d + 1,
+                    dataformats="CHW",
+                )
+                tb_writer.flush()
             if wb_run is not None:
                 import wandb
 
                 wb_run.log({"media/atlas3d_val_depths": wandb.Image(dpil)}, step=args.steps + args.steps_3d + 1)
             torch.save({"atlas3d": atlas3d.state_dict(), "config": cfg.__dict__}, out_dir / "checkpoints" / "atlas3d_final.pt")
 
+    if is_main and tb_writer is not None:
+        tb_writer.flush()
+        tb_writer.close()
     if is_main and wb_run is not None:
         wb_run.finish()
     if dist.is_initialized():

@@ -49,41 +49,42 @@ def confidence_weighted_depth_loss(
       L_grad = (1/|P|) * sum_{(i,j) in P} ((c_i + c_j)/2) * |r_i - r_j|
       L_depth = lambda * (L_conf + beta * L_grad)
     """
-    conf = 1.0 + torch.exp(pred_conf_logit.clamp(-10.0, 10.0))
-    gt_log_depth = torch.log(gt_depth.clamp_min(1e-4))
-    r = pred_log_depth - gt_log_depth
+    pred_ld = pred_log_depth.to(torch.float32)
+    pred_cl = pred_conf_logit.to(torch.float32)
+    gt_d = gt_depth.to(torch.float32)
 
-    valid = valid_mask & (gt_depth > 1e-4)
-    if not bool(valid.any()):
-        zero = pred_log_depth.sum() * 0.0
+    conf = 1.0 + torch.exp(pred_cl.clamp(-10.0, 10.0))
+    gt_log_depth = torch.log(gt_d.clamp_min(1e-4))
+    r = pred_ld - gt_log_depth
+
+    valid = valid_mask & (gt_d > 1e-4)
+    valid_f = valid.to(torch.float32)
+    num_valid = valid_f.sum()
+    if float(num_valid.item()) == 0.0:
+        zero = pred_ld.sum() * 0.0
         return zero, {"loss_depth": 0.0, "loss_conf": 0.0, "loss_grad": 0.0, "abs_rel": 0.0}
 
-    l_conf_terms = conf[valid] * r[valid].abs() - cfg.depth_loss_alpha * torch.log(conf[valid])
-    l_conf = l_conf_terms.mean()
+    # Static-shape masked reduction in FP32 (avoids dynamic MaskedSelect on Ascend NPU / XLA)
+    l_conf = ((conf * r.abs() - cfg.depth_loss_alpha * torch.log(conf)) * valid_f).sum() / num_valid
 
     # Horizontal & vertical valid adjacent pixel pairs P
-    pair_h = valid[..., :, :-1] & valid[..., :, 1:]
-    pair_v = valid[..., :-1, :] & valid[..., 1:, :]
+    pair_h = (valid[..., :, :-1] & valid[..., :, 1:]).to(torch.float32)
+    pair_v = (valid[..., :-1, :] & valid[..., 1:, :]).to(torch.float32)
+    num_pairs = pair_h.sum() + pair_v.sum()
 
-    grad_terms: List[torch.Tensor] = []
-    if bool(pair_h.any()):
-        c_h = 0.5 * (conf[..., :, :-1][pair_h] + conf[..., :, 1:][pair_h])
-        dr_h = (r[..., :, :-1][pair_h] - r[..., :, 1:][pair_h]).abs()
-        grad_terms.append(c_h * dr_h)
-    if bool(pair_v.any()):
-        c_v = 0.5 * (conf[..., :-1, :][pair_v] + conf[..., 1:, :][pair_v])
-        dr_v = (r[..., :-1, :][pair_v] - r[..., 1:, :][pair_v]).abs()
-        grad_terms.append(c_v * dr_v)
-
-    if grad_terms:
-        l_grad = torch.cat(grad_terms, dim=0).mean()
+    if float(num_pairs.item()) > 0.0:
+        c_h = 0.5 * (conf[..., :, :-1] + conf[..., :, 1:])
+        dr_h = (r[..., :, :-1] - r[..., :, 1:]).abs()
+        c_v = 0.5 * (conf[..., :-1, :] + conf[..., 1:, :])
+        dr_v = (r[..., :-1, :] - r[..., 1:, :]).abs()
+        l_grad = ((c_h * dr_h * pair_h).sum() + (c_v * dr_v * pair_v).sum()) / num_pairs
     else:
-        l_grad = torch.zeros_like(l_conf)
+        l_grad = pred_ld.sum() * 0.0
 
     l_depth = cfg.depth_loss_lambda * (l_conf + cfg.depth_loss_beta * l_grad)
     with torch.no_grad():
-        pred_z = torch.exp(pred_log_depth[valid].clamp(-10.0, 10.0))
-        abs_rel = ((pred_z - gt_depth[valid]).abs() / gt_depth[valid]).mean().item()
+        pred_z = torch.exp(pred_ld.clamp(-10.0, 10.0))
+        abs_rel = (((pred_z - gt_d).abs() / gt_d.clamp_min(1e-4)) * valid_f).sum().item() / float(num_valid.item())
 
     return l_depth, {
         "loss_depth": float(l_depth.detach().item()),
@@ -433,6 +434,8 @@ class Atlas3DModel(nn.Module):
             pass1_log_d, _, _ = self.predict_depth_teacher_forcing(
                 posed_views, gt_log_depths, valid_masks, generator=generator
             )
+        # Flush AMP autocast weight cache so Pass 2 never reuses no_grad-cast weights
+        torch.clear_autocast_cache()
 
         mixed_ctx_log_d: List[torch.Tensor] = []
         mixed_ctx_valid: List[torch.Tensor] = []

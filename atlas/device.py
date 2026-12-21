@@ -111,9 +111,9 @@ def select_amp_dtype(device: torch.device, precision: str = "auto") -> Tuple[tor
     return torch.float32, False
 
 
-def autocast_context(device: torch.device, amp_dtype: torch.dtype) -> Any:
+def autocast_context(device: torch.device, amp_dtype: torch.dtype, cache_enabled: bool = True) -> Any:
     if device.type in ("cuda", "npu") and amp_dtype != torch.float32:
-        return torch.amp.autocast(device_type=device.type, dtype=amp_dtype)
+        return torch.amp.autocast(device_type=device.type, dtype=amp_dtype, cache_enabled=cache_enabled)
     return nullcontext()
 
 
